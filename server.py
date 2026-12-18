@@ -11,7 +11,8 @@ Só usa a biblioteca padrão + python-chess. Variáveis de ambiente:
   PORT (padrão 7860), STOCKFISH (caminho do executável), API_TOKEN (se definido, exige o header X-Token),
   ENGINES (quantos processos de análise em paralelo, padrão 2), HASH (MB por motor, padrão 64).
 """
-import json, os, queue, random, shutil, threading, time
+import json, os, queue, random, shutil, threading, time, urllib.parse, urllib.request, urllib.error
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import chess
@@ -24,6 +25,12 @@ SF = os.environ.get('STOCKFISH') or shutil.which('stockfish') or '/usr/games/sto
 N_ENGINES = max(1, int(os.environ.get('ENGINES', '2')))
 HASH = max(1, int(os.environ.get('HASH', '64')))   # MB por motor (máquinas pequenas: 16)
 PLAY_ELO = 2500
+# Análise por PROFUNDIDADE (não por tempo): em máquina fraca (0,1 CPU) o tempo rende pouca busca e a nota fica aleatória.
+DEPTH = int(os.environ.get('DEPTH', '14'))            # modo normal
+DEPTH_HARD = int(os.environ.get('DEPTH_HARD', '16'))  # modo brutal
+CAP = float(os.environ.get('CAP', '4'))               # teto de segundos por análise
+CAP_HARD = float(os.environ.get('CAP_HARD', '6'))
+CLOUD = os.environ.get('CLOUD_EVAL', '1') == '1'      # usa a análise pronta (profunda) do Lichess quando existe
 MATE = 10000
 VAL = {chess.PAWN: 100, chess.KNIGHT: 300, chess.BISHOP: 300, chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0}
 
@@ -71,6 +78,53 @@ def cp_of(score: chess.engine.PovScore, turn) -> int:
     if s.is_mate():
         return MATE if s.mate() > 0 else -MATE
     return max(-MATE + 1, min(MATE - 1, s.score()))
+
+
+# ---------------- análise ----------------
+_cache, _clock = OrderedDict(), threading.Lock()
+
+
+def cloud_eval(b):
+    """Avaliação profunda (>= 18) do banco do Lichess para posições conhecidas (aberturas). None se não houver."""
+    if not CLOUD:
+        return None
+    key = ' '.join(b.fen().split()[:4])
+    with _clock:
+        if key in _cache:
+            _cache.move_to_end(key)
+            return _cache[key]
+    r, store = None, True
+    try:
+        url = 'https://lichess.org/api/cloud-eval?' + urllib.parse.urlencode({'fen': b.fen(), 'multiPv': 1})
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'aula-final-chess'}), timeout=1.5) as h:
+            d = json.loads(h.read())
+        pv = d['pvs'][0]
+        mv = chess.Move.from_uci(pv['moves'].split()[0])
+        if mv in b.legal_moves and d.get('depth', 0) >= 18:
+            cpw = (MATE if pv['mate'] > 0 else -MATE) if 'mate' in pv else pv['cp']   # Lichess: visão das brancas
+            r = (cpw if b.turn == chess.WHITE else -cpw, mv.uci(), d.get('depth', 0))
+    except urllib.error.HTTPError as e:
+        store = e.code == 404   # 404 = posição sem análise; outros erros (limite) não ficam guardados
+    except Exception:
+        store = False
+    if store:
+        with _clock:
+            _cache[key] = r
+            if len(_cache) > 20000:
+                _cache.popitem(last=False)
+    return r
+
+
+def evaluate(b, ms):
+    """(cp do lado que joga, melhor lance, profundidade, fonte)."""
+    c = cloud_eval(b)
+    if c:
+        return c[0], c[1], c[2], 'cloud'
+    hard = ms >= 2000
+    lim = chess.engine.Limit(depth=DEPTH_HARD if hard else DEPTH, time=CAP_HARD if hard else CAP)
+    info = judge.run(lambda e: e.analyse(b, lim, multipv=1))[0]
+    best = info['pv'][0].uci() if info.get('pv') else None
+    return cp_of(info['score'], b.turn), best, info.get('depth', 0), 'sf'
 
 
 # ---------------- regras ----------------
@@ -163,7 +217,7 @@ def teacher_move(b, moves, play):
         return u
     ms = max(50, min(5000, int(play.get('ms') or 1000)))
     if play.get('strength') == 'brutal':
-        r = player.run(lambda e: e.play(b, chess.engine.Limit(time=ms / 1000)))
+        r = player.run(lambda e: e.play(b, chess.engine.Limit(time=max(ms, 800) / 1000)))
         return r.move.uci()
     return weak_pick(b, len(moves), rng)
 
@@ -181,10 +235,10 @@ def handle(req):
            'state': state_of(b)}
     if res['state'] == 0 and req.get('analyse'):
         ms = max(50, min(5000, int(req['analyse'])))
-        info = judge.run(lambda e: e.analyse(b, chess.engine.Limit(time=ms / 1000)))
-        res['cp'] = cp_of(info['score'], b.turn)
-        if info.get('pv'):
-            res['best'] = info['pv'][0].uci()
+        cp, best, depth, src = evaluate(b, ms)
+        res['cp'], res['depth'], res['src'] = cp, depth, src
+        if best:
+            res['best'] = best
     elif res['state'] == 1:
         res['cp'] = -MATE
     elif res['state'] == 2:
