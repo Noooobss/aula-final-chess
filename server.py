@@ -1,0 +1,236 @@
+"""Servidor de xadrez do Aula Final (protocolo em ../spec/chess-server.md).
+
+Reproduz o que o jogo do Unity fazia:
+  - análise (avaliação + melhor lance): Stockfish em força máxima;
+  - lance do professor: livro de aberturas (book.txt, o mesmo do Unity) e depois
+      friendly -> todos os lances avaliados a profundidade 4 + ruído (45 cp até o lance 20, 28 cp depois),
+      brutal   -> Stockfish com UCI_Elo 2500;
+  - regras: lances legais, xeque, mate, empates e a regra de "sacrifício".
+
+Só usa a biblioteca padrão + python-chess. Variáveis de ambiente:
+  PORT (padrão 7860), STOCKFISH (caminho do executável), API_TOKEN (se definido, exige o header X-Token),
+  ENGINES (quantos processos de análise em paralelo, padrão 2), HASH (MB por motor, padrão 64).
+"""
+import json, os, queue, random, shutil, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import chess
+import chess.engine
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = int(os.environ.get('PORT', '7860'))
+TOKEN = os.environ.get('API_TOKEN', '')
+SF = os.environ.get('STOCKFISH') or shutil.which('stockfish') or '/usr/games/stockfish'
+N_ENGINES = max(1, int(os.environ.get('ENGINES', '2')))
+HASH = max(1, int(os.environ.get('HASH', '64')))   # MB por motor (máquinas pequenas: 16)
+PLAY_ELO = 2500
+MATE = 10000
+VAL = {chess.PAWN: 100, chess.KNIGHT: 300, chess.BISHOP: 300, chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0}
+
+BOOK = [l.split() for l in open(os.path.join(HERE, 'book.txt')) if l.strip()]
+
+
+# ---------------- motores ----------------
+class Pool:
+    """Processos do Stockfish reaproveitados entre pedidos (abrir um a cada pedido é lento)."""
+
+    def __init__(self, n, options):
+        self.options = options
+        self.q = queue.Queue()
+        for _ in range(n):
+            self.q.put(None)   # criados sob demanda
+
+    def _open(self):
+        e = chess.engine.SimpleEngine.popen_uci(SF)
+        e.configure(self.options)
+        return e
+
+    def run(self, fn):
+        e = self.q.get()
+        try:
+            if e is None:
+                e = self._open()
+            return fn(e)
+        except (chess.engine.EngineTerminatedError, chess.engine.EngineError, BrokenPipeError):
+            try:
+                e.quit()
+            except Exception:
+                pass
+            e = None
+            raise
+        finally:
+            self.q.put(e)
+
+
+judge = Pool(N_ENGINES, {'Threads': 1, 'Hash': HASH})
+player = Pool(1, {'Threads': 1, 'Hash': max(1, HASH // 2), 'UCI_LimitStrength': True, 'UCI_Elo': PLAY_ELO})
+
+
+def cp_of(score: chess.engine.PovScore, turn) -> int:
+    s = score.pov(turn)
+    if s.is_mate():
+        return MATE if s.mate() > 0 else -MATE
+    return max(-MATE + 1, min(MATE - 1, s.score()))
+
+
+# ---------------- regras ----------------
+def build(moves):
+    b = chess.Board()
+    for u in moves:
+        m = chess.Move.from_uci(u)
+        if m not in b.legal_moves:
+            raise ValueError('illegal move ' + u)
+        b.push(m)
+    return b
+
+
+def legal_list(b):
+    out = []
+    for m in b.legal_moves:
+        if m.promotion and m.promotion != chess.QUEEN:
+            continue   # como no jogo original: promoção é sempre dama
+        out.append(m.uci())
+    return out
+
+
+def state_of(b):
+    if b.is_checkmate():
+        return 1
+    if b.is_stalemate() or b.halfmove_clock >= 100 or b.is_insufficient_material() or b.is_repetition(3):
+        return 2
+    return 0
+
+
+def is_sac(moves, uci):
+    """Regra do original: peça (≥300) que vai para uma casa atacada pelas pretas, perdendo ≥200 de material,
+    e a casa não é defendida pelas brancas ou o menor atacante legal vale menos que a peça."""
+    if not moves or moves[-1] != uci:
+        return False
+    before = build(moves[:-1])
+    m = chess.Move.from_uci(uci)
+    piece = before.piece_at(m.from_square)
+    if piece is None:
+        return False
+    pv = VAL[m.promotion] if m.promotion else VAL[piece.piece_type]
+    if pv < 300:
+        return False
+    cap = before.piece_at(m.to_square)
+    cv = VAL[cap.piece_type] if cap else (100 if before.is_en_passant(m) else 0)
+    after = before.copy(stack=False)
+    after.push(m)
+    to = m.to_square
+    them = after.turn   # quem joga agora (as pretas, se o lance foi das brancas)
+    if not after.is_attacked_by(them, to) or pv - cv < 200:
+        return False
+    defended = after.is_attacked_by(not them, to)
+    atk = [VAL[after.piece_at(x.from_square).piece_type] for x in after.legal_moves if x.to_square == to]
+    if not atk:
+        return False
+    return (not defended) or min(atk) < pv
+
+
+# ---------------- lances do professor ----------------
+def book_pick(b, moves, rng):
+    opts = [ln[len(moves)] for ln in BOOK if len(ln) > len(moves) and ln[:len(moves)] == moves]
+    legal = {m.uci() for m in b.legal_moves}
+    while opts:
+        u = rng.choice(opts)
+        if u in legal:
+            return u
+        opts = [o for o in opts if o != u]
+    return None
+
+
+def weak_pick(b, ply, rng):
+    """Unity: Eng.WeakPick(p, 4, ply < 20 ? 45 : 28, rng) — avalia cada lance e soma ruído uniforme."""
+    noise = 45 if ply < 20 else 28
+    n = b.legal_moves.count()
+    infos = judge.run(lambda e: e.analyse(b, chess.engine.Limit(depth=4), multipv=n))
+    best, bs = None, -1e18
+    for info in infos:
+        if 'pv' not in info or not info['pv']:
+            continue
+        sc = cp_of(info['score'], b.turn) + noise * rng.random()
+        if sc > bs:
+            bs, best = sc, info['pv'][0]
+    return best.uci() if best else next(iter(b.legal_moves)).uci()
+
+
+def teacher_move(b, moves, play):
+    rng = random.Random(int(play.get('seed') or 0))
+    u = book_pick(b, moves, rng)
+    if u:
+        return u
+    ms = max(50, min(5000, int(play.get('ms') or 1000)))
+    if play.get('strength') == 'brutal':
+        r = player.run(lambda e: e.play(b, chess.engine.Limit(time=ms / 1000)))
+        return r.move.uci()
+    return weak_pick(b, len(moves), rng)
+
+
+# ---------------- pedido ----------------
+def handle(req):
+    moves = req.get('moves') or []
+    if not isinstance(moves, list) or len(moves) > 600:
+        return {'ok': False, 'err': 'bad_request'}
+    try:
+        b = build(moves)
+    except ValueError as e:
+        return {'ok': False, 'err': str(e)}
+    res = {'ok': True, 'external': True, 'fen': b.fen(), 'legal': legal_list(b), 'inCheck': b.is_check(),
+           'state': state_of(b)}
+    if res['state'] == 0 and req.get('analyse'):
+        ms = max(50, min(5000, int(req['analyse'])))
+        info = judge.run(lambda e: e.analyse(b, chess.engine.Limit(time=ms / 1000)))
+        res['cp'] = cp_of(info['score'], b.turn)
+        if info.get('pv'):
+            res['best'] = info['pv'][0].uci()
+    elif res['state'] == 1:
+        res['cp'] = -MATE
+    elif res['state'] == 2:
+        res['cp'] = 0
+    if res['state'] == 0 and isinstance(req.get('play'), dict):
+        res['play'] = teacher_move(b, moves, req['play'])
+    if isinstance(req.get('sac'), str):
+        res['sac'] = is_sac(moves, req['sac'])
+    return res
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):   # página de saúde (e para "acordar" o servidor)
+        self._send(200, {'ok': True, 'service': 'aula-final-chess', 'engine': os.path.basename(SF)})
+
+    def do_POST(self):
+        if TOKEN and self.headers.get('X-Token') != TOKEN:
+            return self._send(401, {'ok': False, 'err': 'unauthorized'})
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            if n > 20000:
+                return self._send(413, {'ok': False, 'err': 'too_large'})
+            req = json.loads(self.rfile.read(n) or b'{}')
+            t = time.time()
+            res = handle(req)
+            res['ms'] = int((time.time() - t) * 1000)
+            self._send(200, res)
+        except Exception as e:   # nunca derruba o servidor
+            self._send(200, {'ok': False, 'err': 'server: %s' % e})
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+if __name__ == '__main__':
+    # aquece os motores (carregar a rede neural do Stockfish leva alguns segundos)
+    for _ in range(N_ENGINES):
+        threading.Thread(target=lambda: judge.run(lambda e: e.analyse(chess.Board(), chess.engine.Limit(time=0.05)))).start()
+    threading.Thread(target=lambda: player.run(lambda e: e.analyse(chess.Board(), chess.engine.Limit(time=0.05)))).start()
+    print('Aula Final chess server na porta %d (stockfish: %s, token: %s)' % (PORT, SF, 'sim' if TOKEN else 'não'), flush=True)
+    ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()
