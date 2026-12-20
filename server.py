@@ -4,7 +4,7 @@ Reproduz o que o jogo do Unity fazia:
   - análise (avaliação + melhor lance): Stockfish em força máxima;
   - lance do professor: livro de aberturas (book.txt, o mesmo do Unity) e depois
       friendly -> todos os lances avaliados a profundidade 4 + ruído (45 cp até o lance 20, 28 cp depois),
-      brutal   -> Stockfish com UCI_Elo 2500;
+      brutal   -> Stockfish em força total;
   - regras: lances legais, xeque, mate, empates e a regra de "sacrifício".
 
 Só usa a biblioteca padrão + python-chess. Variáveis de ambiente:
@@ -24,7 +24,6 @@ TOKEN = os.environ.get('API_TOKEN', '')
 SF = os.environ.get('STOCKFISH') or shutil.which('stockfish') or '/usr/games/stockfish'
 N_ENGINES = max(1, int(os.environ.get('ENGINES', '2')))
 HASH = max(1, int(os.environ.get('HASH', '64')))   # MB por motor (máquinas pequenas: 16)
-PLAY_ELO = 2500
 # Análise por PROFUNDIDADE (não por tempo): em máquina fraca (0,1 CPU) o tempo rende pouca busca e a nota fica aleatória.
 DEPTH = int(os.environ.get('DEPTH', '14'))            # modo normal
 DEPTH_HARD = int(os.environ.get('DEPTH_HARD', '16'))  # modo brutal
@@ -35,6 +34,25 @@ MATE = 10000
 VAL = {chess.PAWN: 100, chess.KNIGHT: 300, chess.BISHOP: 300, chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0}
 
 BOOK = [l.split() for l in open(os.path.join(HERE, 'book.txt')) if l.strip()]
+
+
+def _theory():
+    """Posições de teoria de abertura (Lichess chess-openings, CC0): lance que cai nelas é "livro"."""
+    s = set()
+    path = os.path.join(HERE, 'openings.txt')
+    if not os.path.exists(path):
+        return s
+    for line in open(path):
+        if line.startswith('#') or not line.strip():
+            continue
+        b = chess.Board()
+        for u in line.split():
+            b.push_uci(u)
+            s.add(b.epd())
+    return s
+
+
+THEORY = _theory()
 
 
 # ---------------- motores ----------------
@@ -70,7 +88,6 @@ class Pool:
 
 
 judge = Pool(N_ENGINES, {'Threads': 1, 'Hash': HASH})
-player = Pool(1, {'Threads': 1, 'Hash': max(1, HASH // 2), 'UCI_LimitStrength': True, 'UCI_Elo': PLAY_ELO})
 
 
 def cp_of(score: chess.engine.PovScore, turn) -> int:
@@ -128,8 +145,15 @@ def evaluate(b, ms):
 
 
 # ---------------- regras ----------------
-def build(moves):
+def build(moves, fen=None):
     b = chess.Board()
+    if fen:   # item "trocar peça": a partida continua de uma posição montada
+        try:
+            b = chess.Board(fen)
+        except ValueError:
+            raise ValueError('bad_position')
+        if not b.is_valid():
+            raise ValueError('bad_position')
     for u in moves:
         m = chess.Move.from_uci(u)
         if m not in b.legal_moves:
@@ -155,12 +179,12 @@ def state_of(b):
     return 0
 
 
-def is_sac(moves, uci):
+def is_sac(moves, uci, fen=None):
     """Regra do original: peça (≥300) que vai para uma casa atacada pelas pretas, perdendo ≥200 de material,
     e a casa não é defendida pelas brancas ou o menor atacante legal vale menos que a peça."""
     if not moves or moves[-1] != uci:
         return False
-    before = build(moves[:-1])
+    before = build(moves[:-1], fen)
     m = chess.Move.from_uci(uci)
     piece = before.piece_at(m.from_square)
     if piece is None:
@@ -210,14 +234,15 @@ def weak_pick(b, ply, rng):
     return best.uci() if best else next(iter(b.legal_moves)).uci()
 
 
-def teacher_move(b, moves, play):
+def teacher_move(b, moves, play, fen=None):
     rng = random.Random(int(play.get('seed') or 0))
-    u = book_pick(b, moves, rng)
+    u = None if fen else book_pick(b, moves, rng)
     if u:
         return u
     ms = max(50, min(5000, int(play.get('ms') or 1000)))
     if play.get('strength') == 'brutal':
-        r = player.run(lambda e: e.play(b, chess.engine.Limit(time=max(ms, 800) / 1000)))
+        # força total, só no Brutal (sem limite de Elo)
+        r = judge.run(lambda e: e.play(b, chess.engine.Limit(time=max(ms, 800) / 1000)))
         return r.move.uci()
     return weak_pick(b, len(moves), rng)
 
@@ -227,12 +252,17 @@ def handle(req):
     moves = req.get('moves') or []
     if not isinstance(moves, list) or len(moves) > 600:
         return {'ok': False, 'err': 'bad_request'}
+    fen = req.get('fen') or None
+    if fen is not None and (not isinstance(fen, str) or len(fen) > 100):
+        return {'ok': False, 'err': 'bad_position'}
     try:
-        b = build(moves)
+        b = build(moves, fen)
     except ValueError as e:
         return {'ok': False, 'err': str(e)}
     res = {'ok': True, 'external': True, 'fen': b.fen(), 'legal': legal_list(b), 'inCheck': b.is_check(),
-           'state': state_of(b)}
+           'state': state_of(b), 'v': 2}   # v2: aceita "fen" (item de trocar peça)
+    if moves and b.epd() in THEORY:
+        res['book'] = True
     if res['state'] == 0 and req.get('analyse'):
         ms = max(50, min(5000, int(req['analyse'])))
         cp, best, depth, src = evaluate(b, ms)
@@ -244,9 +274,9 @@ def handle(req):
     elif res['state'] == 2:
         res['cp'] = 0
     if res['state'] == 0 and isinstance(req.get('play'), dict):
-        res['play'] = teacher_move(b, moves, req['play'])
+        res['play'] = teacher_move(b, moves, req['play'], fen)
     if isinstance(req.get('sac'), str):
-        res['sac'] = is_sac(moves, req['sac'])
+        res['sac'] = is_sac(moves, req['sac'], fen)
     return res
 
 
@@ -285,6 +315,5 @@ if __name__ == '__main__':
     # aquece os motores (carregar a rede neural do Stockfish leva alguns segundos)
     for _ in range(N_ENGINES):
         threading.Thread(target=lambda: judge.run(lambda e: e.analyse(chess.Board(), chess.engine.Limit(time=0.05)))).start()
-    threading.Thread(target=lambda: player.run(lambda e: e.analyse(chess.Board(), chess.engine.Limit(time=0.05)))).start()
     print('Aula Final chess server na porta %d (stockfish: %s, token: %s)' % (PORT, SF, 'sim' if TOKEN else 'não'), flush=True)
     ThreadingHTTPServer(('0.0.0.0', PORT), Handler).serve_forever()

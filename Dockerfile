@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir chess==2.0.0
 RUN useradd -m -u 1000 user
 USER user
 WORKDIR /home/user/app
-COPY --chown=user server.py book.txt ./
+COPY --chown=user server.py book.txt openings.txt ./
 # padrão para máquinas pequenas (Render free: 512 MB, 0,1 CPU); o Render define PORT sozinho
 ENV PORT=10000 STOCKFISH=/usr/local/bin/stockfish ENGINES=1 HASH=16
 EXPOSE 10000
