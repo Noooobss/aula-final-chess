@@ -13,6 +13,7 @@ Só usa a biblioteca padrão + python-chess. Variáveis de ambiente:
 """
 import json, os, queue, random, shutil, threading, time, urllib.parse, urllib.request, urllib.error
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import chess
@@ -247,6 +248,38 @@ def teacher_move(b, moves, play, fen=None):
     return weak_pick(b, len(moves), rng)
 
 
+# ---------------- revisão da partida (ranking) ----------------
+REVIEW_LIMIT = chess.engine.Limit(depth=int(os.environ.get('REVIEW_DEPTH', '12')), time=float(os.environ.get('REVIEW_CAP', '0.25')))
+
+
+def review(moves, fen=None):
+    """Avalia todas as posições da partida (cp na visão das BRANCAS) e o melhor lance de cada uma."""
+    b = chess.Board(fen) if fen else chess.Board()
+    boards = [b.copy(stack=False)]
+    for u in moves[:240]:
+        b.push(chess.Move.from_uci(u))
+        boards.append(b.copy(stack=False))
+
+    def ev(i):
+        bb = boards[i]
+        if bb.is_checkmate():
+            return (-MATE if bb.turn == chess.WHITE else MATE), None
+        if bb.is_stalemate() or bb.is_insufficient_material():
+            return 0, None
+        c = cloud_eval(bb) if i < 24 else None   # aberturas: análise pronta do Lichess
+        if c:
+            cp, best = c[0], c[1]
+        else:
+            info = judge.run(lambda e: e.analyse(bb, REVIEW_LIMIT))
+            cp = cp_of(info['score'], bb.turn)
+            best = info['pv'][0].uci() if info.get('pv') else None
+        return (cp if bb.turn == chess.WHITE else -cp), best
+
+    with ThreadPoolExecutor(max_workers=N_ENGINES) as ex:
+        out = list(ex.map(ev, range(len(boards))))
+    return {'evals': [o[0] for o in out], 'best': [o[1] for o in out]}
+
+
 # ---------------- pedido ----------------
 def handle(req):
     moves = req.get('moves') or []
@@ -259,8 +292,10 @@ def handle(req):
         b = build(moves, fen)
     except ValueError as e:
         return {'ok': False, 'err': str(e)}
+    if req.get('review'):
+        return {'ok': True, 'state': state_of(b), 'turn': 'w' if b.turn == chess.WHITE else 'b', 'review': review(moves, fen), 'v': 3}
     res = {'ok': True, 'external': True, 'fen': b.fen(), 'legal': legal_list(b), 'inCheck': b.is_check(),
-           'state': state_of(b), 'v': 2}   # v2: aceita "fen" (item de trocar peça)
+           'state': state_of(b), 'v': 3}   # v2: aceita "fen" (item de trocar peça); v3: "review"
     if moves and b.epd() in THEORY:
         res['book'] = True
     if res['state'] == 0 and req.get('analyse'):
