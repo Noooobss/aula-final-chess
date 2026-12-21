@@ -220,11 +220,18 @@ def book_pick(b, moves, rng):
     return None
 
 
-def weak_pick(b, ply, rng):
-    """Unity: Eng.WeakPick(p, 4, ply < 20 ? 45 : 28, rng) — avalia cada lance e soma ruído uniforme."""
-    noise = 45 if ply < 20 else 28
-    n = b.legal_moves.count()
-    infos = judge.run(lambda e: e.analyse(b, chess.engine.Limit(depth=4), multipv=n))
+def weak_pick(b, ply, rng, elo=1400):
+    """Unity: Eng.WeakPick(p, 4, ply < 20 ? 45 : 28, rng) — avalia cada lance e soma ruído uniforme.
+    elo < 1400: mais ruído e às vezes um lance qualquer (100 = quase aleatório)."""
+    t = max(0.0, min(1.0, (1400 - elo) / 1300))
+    if t > 0 and rng.random() < 0.45 * t ** 1.5:
+        return rng.choice(list(b.legal_moves)).uci()
+    noise = (45 if ply < 20 else 28) + 900 * t ** 1.4
+    depth, n = 4, b.legal_moves.count()
+    if elo > 1400:   # 1400..2000: busca mais funda, menos ruído e só entre os melhores lances
+        u = min(1.0, (elo - 1400) / 600)
+        depth, noise, n = 5 + int(round(5 * u)), 40 * (1 - u) + 6, min(n, 6)
+    infos = judge.run(lambda e: e.analyse(b, chess.engine.Limit(depth=depth), multipv=n))
     best, bs = None, -1e18
     for info in infos:
         if 'pv' not in info or not info['pv']:
@@ -245,7 +252,8 @@ def teacher_move(b, moves, play, fen=None):
         # força total, só no Brutal (sem limite de Elo)
         r = judge.run(lambda e: e.play(b, chess.engine.Limit(time=max(ms, 800) / 1000)))
         return r.move.uci()
-    return weak_pick(b, len(moves), rng)
+    elo = max(100, min(2000, int(play.get('elo') or 1400)))
+    return weak_pick(b, len(moves), rng, elo)
 
 
 # ---------------- revisão da partida (ranking) ----------------
